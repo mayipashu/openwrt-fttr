@@ -1,13 +1,14 @@
 # 本 fork 的分支策略
 
-**本仓库不再同步上游。** 从 2026-11-28 起，`mayipashu/openwrt-fttr` 是
-H3C HM2004-DU 的**独立维护分支**，只用来承载自己的修改，不再 merge / rebase
-上游 `LazuliKao/openwrt-fttr`。
+**本仓库跟随上游，并在其上叠加本地修复。**
 
-## 为什么冻结
+> 历史说明：2026-11-28 ~ 2026-12-03 期间本仓库曾冻结上游（不 merge），
+> 理由是上游一直没修两个光口问题。但冻结导致错过了上游 19 个新功能
+> （FTTR 下行口数量可配置、下行桥接统一管理、ACS/CWMP 会话复用、
+> OMCI、NPU 流计数器上报等）。2026-12-03 起改为**跟随上游 + 本地补丁**，
+> 并保留构建期特征断言，防止 merge 时把光口修复弄丢。
 
-冻结时的基点是上游 `e78b5a3`（2026-11-27）。上游 `main` 之后继续演进，
-但**我们修过的两个光口问题它始终没修**，代码仍是原样：
+## 曾冻结的原因（这三条上游至今仍未修，仍是我们的本地补丁）
 
 1. `fttr/src/src/platform/h3c_hm2004_du/fmcs.rs` → `update_gpon_control()`
    对本函数不拥有的位做严格读回比较。FMCS FPGA 在下行 PON 引擎运行期间
@@ -24,43 +25,55 @@ H3C HM2004-DU 的**独立维护分支**，只用来承载自己的修改，不�
    任何一次 SPI 抖动都会关掉下行光，而 `Unknown` 没有自动恢复路径，
    只能人工 `fttrctl optical reload`。表现是开机一段时间后 FTTR 从机全掉。
 
-跟着上游走 = 反复把这两个坑带回来，所以改为冻结。
+3. `fttr/src/src/platform/h3c_hm2004_du/calibration.rs` → `poll_runtime()`
+   温度补偿任一次瞬时失败就把 `hardware_applied` 置 false，导致光参数
+   （温度/电压/偏置/发送功率）整体消失、补偿永久停摆，只能重启恢复。
+
+这三条由本仓库的本地提交承载，**merge 上游后必须仍在**。
 
 ## 分支
 
 | 分支 | 用途 |
 |---|---|
-| `hm2004-stable` | **默认分支，构建只用这个。** 上游 `e78b5a3` + 两个光口修复 |
-| `main` | 与 `hm2004-stable` 指向同一提交，仅作兜底，避免误用未修复代码 |
-| `hm2004-stable-backup-1128` | 旧基线（上游 `c6192f6` + 两个修复）留档 |
+| `hm2004-stable` | **默认分支，构建只用这个。** 上游 `main` + 本地光口修复 |
+| `main` | 与 `hm2004-stable` 同步，兜底 |
 
-## 改代码的规则
+## 同步上游的做法
 
-1. 直接在 `hm2004-stable` 上提交，不建立上游跟踪分支。
-2. **不要**使用 GitHub 的 “Sync fork”，也不要 `git merge upstream/main`。
-3. 改了 `fmcs.rs` 或 `optical_owner.rs` 的话，必须保证下面三个标记还在，
-   否则固件构建会在 `diy-part1.sh` 的特征断言处 `::error` 停下：
+```sh
+git fetch upstream main          # upstream = https://github.com/LazuliKao/openwrt-fttr
+git merge upstream/main
+# 已知冲突点：fttr/src/src/platform/h3c_hm2004_du/runtime.rs
+#   本地：RecoveryBackoff（OpticalState::Unknown 指数退避恢复）
+#   上游：use ...openwrt::network; + is_downstream_port()
+#   → 两者都要保留，删掉本地已被上游取代的 fn setup_bridge() 包装
+cd fttr/src && cargo check --lib   # 必须过
+```
 
-   - `GPON_CONTROL_READBACK_ATTEMPTS`（写后有界重试）
-   - `let owned = GPON_TX | GPON_FEC`（只比较自有位）
-   - `a_poll_failure_keeps_the_line_up`（轮询失败不关光口的测试名）
+> `runtime.rs` 是唯一反复冲突的文件。上游把 `setup_bridge()`（无参包装）
+> 重构为 `network::setup_bridge()` + `network::start(..., is_downstream_port)`，
+> 所以本地那个包装要删、`use ...openwrt::network;` 要留。
+
+## 改代码 / merge 的安全网
+
+构建仓库 `mayipashu/Actions-PONWRT-HM2004` 的 `diy-part1.sh` 会在编译前
+断言这三个特征字符串，缺任一直接 `::error` 停下，不会产出「看起来正常
+但下行光会黑」的固件：
+
+- `GPON_CONTROL_READBACK_ATTEMPTS`（写后有界重试）
+- `let owned = GPON_TX | GPON_FEC`（只比较自有位）
+- `a_poll_failure_keeps_the_line_up`（轮询失败不关光口的测试名）
+
+改 `fmcs.rs` / `optical_owner.rs` / `calibration.rs` 时不要让它们消失。
 
 ## 第三方依赖
 
-`rumqttd` 原本指向 `github.com/LazuliKao/rumqtt.git`，已改为自己的 fork
-`github.com/mayipashu/rumqtt.git`，**rev 不变**（`e7ad1ac9`，即其 `main` 尖端），
-代码完全等价，只是不再依赖上游仓库的可用性。
-`Cargo.lock` 的 `source` 字段已同步，`cargo metadata --locked` 通过。
+`rumqttd` 指向 `github.com/mayipashu/rumqtt.git`（见 `fttr/src/Cargo.toml`）。
+merge 上游时若上游改了 `Cargo.toml` 的这一行，需要改回自己的 fork，
+否则会重新指向 `LazuliKao/rumqtt`。
 
-## 固件构建怎么取
+## 相关仓库
 
-构建仓库 `mayipashu/Actions-PONWRT-HM2004` 的默认值：
-
-```
-PRIVATE_REPO        = mayipashu/openwrt-fttr
-PRIVATE_REPO_BRANCH = hm2004-stable
-FTTR_LUCI_REPO      = mayipashu/luci-app-fttr   (branch: package)
-```
-
-`luci-theme-fluent` 同样已 fork 到 `mayipashu/luci-theme-fluent`，
-构建脚本从该 fork 克隆。至此整条构建链路不再访问 `LazuliKao/*`。
+- `mayipashu/luci-app-fttr@package` —— 前端界面包，**直接镜像上游生成的
+  `package` 分支**（本地无改动），同步见该仓库 `FORK-POLICY.md`
+- `mayipashu/rumqtt@main` —— fttrd 的 MQTT 依赖
