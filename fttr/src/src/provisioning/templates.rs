@@ -87,32 +87,33 @@ fn parse_target_cidr(raw: &str) -> Result<(std::net::Ipv4Addr, u8), String> {
 
 fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridgeConfig, String> {
     use super::model::{AcsBridgeConfig, AcsPathMatch, AcsRedirectRuleConfig, AcsRedirectScope};
+    use fttr_api::uci_defaults::{acs_bridge, acs_redirect};
     let switches: Vec<_> = all.iter().filter(|(_, s)| s.kind == "acs_bridge").collect();
     if switches.len() > 1 || switches.first().is_some_and(|(id, _)| id != "acs_bridge") {
         return Err("acs_bridge requires one named acs_bridge section".into());
     }
     let (enabled, management_gateway) = if let Some((_, s)) = switches.first() {
         (
-            parse_bool_flag(s.get("enabled"), false, "acs_bridge enabled")?,
+            parse_bool_flag(s.get("enabled"), acs_bridge::ENABLED, "acs_bridge enabled")?,
             parse_bool_flag(
                 s.get("management_gateway"),
-                false,
+                acs_bridge::MANAGEMENT_GATEWAY,
                 "acs_bridge management_gateway",
             )?,
         )
     } else {
-        (false, false)
+        (acs_bridge::ENABLED, acs_bridge::MANAGEMENT_GATEWAY)
     };
 
     let mut rules = Vec::new();
     for (id, s) in all.iter().filter(|(_, s)| s.kind == "acs_redirect") {
         let rule_enabled = parse_bool_flag(
             s.get("enabled"),
-            true,
+            acs_redirect::ENABLED,
             &format!("acs_redirect {id} enabled"),
         )?;
-        let scope = match s.get("scope") {
-            "" | "lan" => AcsRedirectScope::Lan,
+        let scope = match s.get_nonempty("scope", acs_redirect::SCOPE) {
+            "lan" => AcsRedirectScope::Lan,
             "management" => AcsRedirectScope::Management,
             "both" => AcsRedirectScope::Both,
             other => {
@@ -124,7 +125,7 @@ fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridge
         let (target_ip, target_prefix) = parse_target_cidr(s.get("target_ip"))?;
         let port_raw = s.get("target_port");
         let target_port = if port_raw.is_empty() {
-            7547
+            acs_redirect::TARGET_PORT
         } else {
             if !port_raw.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!("acs_redirect {id} invalid target_port: {port_raw}"));
@@ -183,6 +184,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     // Share its validation so config check and optical startup accept the same input.
     crate::optical::settings_from_view(view).map_err(|error| error.to_string())?;
     crate::optical::calibration_from_view(view).map_err(|error| error.to_string())?;
+    crate::platform::openwrt::network::validate_config(view)?;
     let all = config::sections_from_view(view)?;
     let fiberhome: Vec<_> = all.iter().filter(|(_, s)| s.kind == "fiberhome").collect();
     if fiberhome.len() > 1 || fiberhome.first().is_some_and(|(id, _)| id != "fiberhome") {
@@ -226,13 +228,18 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         .map(|(_, s)| s.get("enabled"))
         .unwrap_or("")
     {
-        "" | "0" | "false" => false,
+        "" => fttr_api::uci_defaults::mqtt_bridge::ENABLED,
+        "0" | "false" => false,
         "1" | "true" => true,
         _ => return Err("mqtt_bridge enabled must be 0 or 1".into()),
     };
     let acs_bridge = parse_acs_bridge(&all)?;
     // Validate every template, including ones not assigned to a group yet.
     for (id, s) in &all {
+        if s.kind == "downstream" {
+            // The same parser already validated the complete host bridge policy.
+            continue;
+        }
         if !matches!(
             s.kind.as_str(),
             "optical"
@@ -268,13 +275,22 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "device",
                 "name",
             ],
-            "omci_auth" => &["auth_mode", "auth_loid", "auth_password", "schema_version"],
+            "omci_auth" => &[
+                "auth_mode",
+                "auth_loid",
+                "auth_password",
+                "auth_ploam_password",
+                "auth_ploam_password_hex",
+                "schema_version",
+            ],
             "optical" => &["enabled", "downstream_tx_enabled", "fec_enabled"],
             "calibration" => &["source"],
             "device" => &[
                 "auth_mode",
                 "auth_loid",
                 "auth_password",
+                "auth_ploam_password",
+                "auth_ploam_password_hex",
                 "name",
                 "optical_sn",
                 "onu_id",
@@ -286,6 +302,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "connection_request",
                 "connection_request_defaults",
                 "connection_request_port",
+                "manage_periodic_inform",
                 "connection_request_username",
                 "connection_request_password",
             ],
@@ -440,8 +457,10 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         get(&all, template_id, "template")?;
         let mut dev = d.clone();
         if dev.get("wifi_cleanup").is_empty() {
-            dev.options
-                .insert("wifi_cleanup".into(), vec!["disable".into()]);
+            dev.options.insert(
+                "wifi_cleanup".into(),
+                vec![fttr_api::uci_defaults::device::WIFI_CLEANUP.into()],
+            );
         }
         dev.options.insert(
             "cwmp_id".into(),
@@ -651,7 +670,10 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     let mut canonical = String::new();
     let mut business_canonical = String::new();
     for (id, s) in &all {
-        if !matches!(s.kind.as_str(), "optical" | "calibration" | "fiberhome") {
+        if !matches!(
+            s.kind.as_str(),
+            "optical" | "calibration" | "fiberhome" | "downstream"
+        ) {
             let mut business = s.clone();
             if business.kind == "device" {
                 business.options.remove("onu_id");
@@ -758,6 +780,21 @@ mod tests {
     }
 
     #[test]
+    fn downstream_bridge_is_independent_of_provisioning_revisions() {
+        let default = super::compile("").unwrap();
+        let configured = super::compile(
+            "config downstream 'downstream'\noption bridge 'br-fttr'\noption bridge_ports '2'\n",
+        )
+        .unwrap();
+        assert_eq!(default.revision, configured.revision);
+        assert_eq!(default.business_revision(), configured.business_revision());
+        assert!(
+            super::compile("config downstream 'downstream'\noption bridge_ports '129'\n").is_err()
+        );
+        assert!(super::compile("config h3c 'h3c'\noption lan_ports '2'\n").is_err());
+    }
+
+    #[test]
     fn fiberhome_rx_snapshot_accepts_legacy_and_boolean_options() {
         let base = "config fiberhome 'fiberhome'\n option onu_count '128'\n";
         let legacy = super::compile(base).unwrap();
@@ -850,6 +887,18 @@ mod tests {
     }
 
     #[test]
+    fn installed_provisioning_preset_is_distinct_from_missing_options() {
+        let factory = super::compile(include_str!("../../../files/fttr.config")).unwrap();
+        let minimal = super::compile("config provisioning 'provisioning'\n").unwrap();
+        assert!(factory.enabled && factory.automatic);
+        assert_eq!(factory.interval_seconds, 30 * 60);
+        assert!(!minimal.enabled && !minimal.automatic);
+        assert_eq!(minimal.interval_seconds, 0);
+        assert_eq!(minimal.triggers, factory.triggers);
+        assert!(super::compile("config management 'management'\n").is_err());
+    }
+
+    #[test]
     fn mqtt_bridge_switch_is_strict_and_independent_of_business_revision() {
         let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'hl202-mqtt'\n option group 'g'\n";
         let off = super::compile(base).unwrap();
@@ -874,7 +923,8 @@ mod tests {
     #[test]
     fn acs_bridge_and_redirect_rules_validate_cidr_port_path_and_device_and_keep_business_revision()
     {
-        let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\n";
+        // Redirect rules select an optical device independently of its provisioning backend.
+        let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\n";
         let off = super::compile(base).unwrap();
         assert!(!off.acs_bridge.enabled);
         let on = super::compile(&format!(
@@ -912,10 +962,12 @@ mod tests {
             "config acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '/bad/../path'\n",
             "config acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option scope 'wan'\n",
             "config acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option device 'missing'\n",
-            "config device 'dup'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\nconfig acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option device 'H3CT1234ABCD'\n",
         ] {
             assert!(super::compile(&format!("{base}{bad}")).is_err(), "{bad}");
         }
+        let ambiguous = format!("{base}config device 'H3CT1234ABCD'\n option optical_sn 'H3CT1234ABCE'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\nconfig acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option device 'H3CT1234ABCD'\n");
+        let error = super::compile(&ambiguous).err().unwrap();
+        assert!(error.contains("ambiguous device target"), "{error}");
     }
 
     #[test]

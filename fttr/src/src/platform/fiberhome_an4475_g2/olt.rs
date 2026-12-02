@@ -15,8 +15,8 @@ use super::{
     downstream::SendError,
     gdba::{
         configure_alloc, configure_ds_active_pending_slot, read_b_all_set_thd,
-        read_eight_times_dba_granularity, recalculate_b_all_bandwidth, set_na_num, GdbaAllocConfig,
-        GdbaGapConfig,
+        read_eight_times_dba_granularity, read_onu_fec_bitmap, recalculate_b_all_bandwidth,
+        set_na_num, GdbaAllocConfig, GdbaGapConfig,
     },
     initialization::{
         self,
@@ -67,6 +67,20 @@ impl OnuUpstreamRate {
             Self::Rate2p5G => 7,
         }
     }
+
+    pub const fn stock_pon_mode(self) -> &'static str {
+        match self {
+            Self::Rate1p25G => "GPON",
+            Self::Rate2p5G => "GPON_SYM",
+        }
+    }
+
+    pub const fn uplink_gbps(self) -> f32 {
+        match self {
+            Self::Rate1p25G => 1.244,
+            Self::Rate2p5G => 2.488,
+        }
+    }
 }
 
 /// Local activation progress matching stock states `3` (Ranging),
@@ -108,8 +122,10 @@ pub struct ManagedOnu {
 }
 
 /// Events collected by a single `FslOltSession::poll_once` cycle.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct OltPollReport {
+    pub errors: Vec<(GponInterrupt, &'static str, io::Error)>,
+    pub offline: Vec<(u8, &'static str)>,
     pub interrupts: Vec<GponInterrupt>,
     pub ploams: Vec<PloamRecord>,
     /// Records skipped for the same metadata flag as the stock dispatcher.
@@ -195,6 +211,9 @@ pub struct FslOltSession<B: Bus> {
     gdba_pending_initialized: bool,
     active_na_tconts: BTreeSet<u8>,
     onus: BTreeMap<u8, ManagedOnu>,
+    retired: BTreeMap<u8, ManagedOnu>,
+    registrations: BTreeMap<u8, (u64, u64)>,
+    next_epoch: u64,
     onu_pins: BTreeMap<String, u8>,
     state_entered_at: BTreeMap<u8, Instant>,
     losi_counts: BTreeMap<u8, u8>,
@@ -203,8 +222,8 @@ pub struct FslOltSession<B: Bus> {
     /// itself is never written (its latch/clear semantics are unverified).
     last_dying_gasp_bitmap: [u32; 4],
     pending_port_id_acks: Vec<PendingPortIdAck>,
-    blacklist: BTreeSet<([u8; 8], OnuUpstreamRate)>,
-    whitelist: BTreeSet<([u8; 8], OnuUpstreamRate)>,
+    blacklist: BTreeSet<[u8; 8]>,
+    whitelist: BTreeMap<[u8; 8], OnuUpstreamRate>,
     auto_whitelist: bool,
     /// Per-session PON sequence matching stock `g_fslstack_ploam_seq`.
     next_port_id_sequence: u16,
@@ -222,6 +241,9 @@ impl<B: Bus> FslOltSession<B> {
             gdba_pending_initialized: false,
             active_na_tconts: BTreeSet::new(),
             onus: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            registrations: BTreeMap::new(),
+            next_epoch: 0,
             onu_pins: BTreeMap::new(),
             state_entered_at: BTreeMap::new(),
             losi_counts: BTreeMap::new(),
@@ -229,7 +251,7 @@ impl<B: Bus> FslOltSession<B> {
             last_dying_gasp_bitmap: [0; 4],
             pending_port_id_acks: Vec::new(),
             blacklist: BTreeSet::new(),
-            whitelist: BTreeSet::new(),
+            whitelist: BTreeMap::new(),
             auto_whitelist: true,
             next_port_id_sequence: 0,
         }
@@ -239,28 +261,32 @@ impl<B: Bus> FslOltSession<B> {
         &self.pending_port_id_acks
     }
 
-    pub fn add_to_blacklist(&mut self, serial_number: [u8; 8], rate: OnuUpstreamRate) {
-        self.blacklist.insert((serial_number, rate));
+    pub fn add_to_blacklist(&mut self, serial_number: [u8; 8]) {
+        self.blacklist.insert(serial_number);
     }
 
-    pub fn remove_from_blacklist(&mut self, serial_number: [u8; 8], rate: OnuUpstreamRate) -> bool {
-        self.blacklist.remove(&(serial_number, rate))
+    pub fn remove_from_blacklist(&mut self, serial_number: [u8; 8]) -> bool {
+        self.blacklist.remove(&serial_number)
     }
 
-    pub fn is_blacklisted(&self, serial_number: [u8; 8], rate: OnuUpstreamRate) -> bool {
-        self.blacklist.contains(&(serial_number, rate))
+    pub fn is_blacklisted(&self, serial_number: [u8; 8]) -> bool {
+        self.blacklist.contains(&serial_number)
     }
 
     pub fn add_to_whitelist(&mut self, serial_number: [u8; 8], rate: OnuUpstreamRate) {
-        self.whitelist.insert((serial_number, rate));
+        self.whitelist.insert(serial_number, rate);
     }
 
-    pub fn remove_from_whitelist(&mut self, serial_number: [u8; 8], rate: OnuUpstreamRate) -> bool {
-        self.whitelist.remove(&(serial_number, rate))
+    pub fn remove_from_whitelist(&mut self, serial_number: [u8; 8]) -> bool {
+        self.whitelist.remove(&serial_number).is_some()
     }
 
-    pub fn is_whitelisted(&self, serial_number: [u8; 8], rate: OnuUpstreamRate) -> bool {
-        self.whitelist.contains(&(serial_number, rate))
+    pub fn is_whitelisted(&self, serial_number: [u8; 8]) -> bool {
+        self.whitelist.contains_key(&serial_number)
+    }
+
+    pub fn whitelisted_rate(&self, serial_number: [u8; 8]) -> Option<OnuUpstreamRate> {
+        self.whitelist.get(&serial_number).copied()
     }
 
     pub fn set_auto_whitelist(&mut self, enabled: bool) {
@@ -342,6 +368,13 @@ impl<B: Bus> FslOltSession<B> {
         self.onus.get(&onu_id)
     }
 
+    pub fn alarm_counts(&self, onu_id: u8) -> (u8, u8) {
+        (
+            self.losi_counts.get(&onu_id).copied().unwrap_or(0),
+            self.lofi_counts.get(&onu_id).copied().unwrap_or(0),
+        )
+    }
+
     pub fn find_onu_by_sn(&self, serial_number: &[u8; 8]) -> Option<ManagedOnu> {
         self.onus
             .values()
@@ -353,6 +386,30 @@ impl<B: Bus> FslOltSession<B> {
         self.onus
             .values()
             .filter(|onu| onu.state == OnuState::Active)
+    }
+
+    pub(super) fn managed_ids(&self) -> Vec<u8> {
+        self.onus.keys().copied().collect()
+    }
+
+    pub(super) fn has_pending_cleanup(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
+    pub(super) fn publish_registration(&mut self, id: u8, first_service_generation: u64) {
+        self.next_epoch += 1;
+        self.registrations
+            .insert(id, (self.next_epoch, first_service_generation));
+    }
+
+    pub(super) fn registration_epoch(&self, id: u8) -> Option<u64> {
+        self.registrations.get(&id).map(|&(epoch, _)| epoch)
+    }
+
+    pub(super) fn first_service_generation(&self, id: u8) -> Option<u64> {
+        self.registrations
+            .get(&id)
+            .map(|&(_, generation)| generation)
     }
 
     /// Evaluates stock per-ONU offline alarm interrupts (`DyingGasp`, `Losi`, `Lofi`)
@@ -369,8 +426,8 @@ impl<B: Bus> FslOltSession<B> {
     pub fn evaluate_alarm_interrupts(
         &mut self,
         interrupts: &[GponInterrupt],
-    ) -> io::Result<Vec<(u8, &'static str)>> {
-        self.require_initialized()?;
+        mut on_read_error: impl FnMut(GponInterrupt, io::Error),
+    ) -> Vec<(u8, &'static str)> {
         let mut offline = Vec::new();
         let active: Vec<(u8, u16)> = self
             .onus
@@ -379,8 +436,19 @@ impl<B: Bus> FslOltSession<B> {
             .map(|onu| (onu.onu_id, onu.onu_index))
             .collect();
 
-        if interrupts.contains(&GponInterrupt::DyingGasp) {
-            let bitmap = read_alarm_bitmap(&mut self.mgmt.fsl, GPON_DYING_GASP_ALM)?;
+        let mut read = |kind, addr| {
+            if !interrupts.contains(&kind) {
+                return None;
+            }
+            match read_alarm_bitmap(&mut self.mgmt.fsl, addr) {
+                Ok(bitmap) => Some(bitmap),
+                Err(error) => {
+                    on_read_error(kind, error);
+                    None
+                }
+            }
+        };
+        if let Some(bitmap) = read(GponInterrupt::DyingGasp, GPON_DYING_GASP_ALM) {
             // The bitmap's latch/clear semantics are unverified (see
             // read_alarm_bitmap). React only to newly set bits so a latched
             // stale bit cannot kill a slot-reused ONU; a missed event on
@@ -402,31 +470,37 @@ impl<B: Bus> FslOltSession<B> {
         // offline detection. Slot reuse starts from cleared counters (removed
         // on deactivation), leaving only the unverified latched-bit case --
         // see EVIDENCE/BENCH-CHECKLIST.md section 1 before changing this.
-        if interrupts.contains(&GponInterrupt::Losi) {
-            let bitmap = read_alarm_bitmap(&mut self.mgmt.fsl, GPON_LOSI_ALM)?;
+        if let Some(bitmap) = read(GponInterrupt::Losi, GPON_LOSI_ALM) {
             for &(onu_id, onu_index) in &active {
                 if alarm_bitmap_contains(&bitmap, onu_index) {
                     let count = self.losi_counts.entry(onu_id).or_insert(0);
                     *count = count.saturating_add(1);
+                    println!(
+                        "[*] FSL alarm bitmap match: kind=losi onu={onu_id} index={onu_index} count={count} word0={:#010x}",
+                        bitmap[0]
+                    );
                     if *count > 5 && !offline.iter().any(|&(id, _)| id == onu_id) {
                         offline.push((onu_id, "losi"));
                     }
                 }
             }
         }
-        if interrupts.contains(&GponInterrupt::Lofi) {
-            let bitmap = read_alarm_bitmap(&mut self.mgmt.fsl, GPON_LOFI_ALM)?;
+        if let Some(bitmap) = read(GponInterrupt::Lofi, GPON_LOFI_ALM) {
             for &(onu_id, onu_index) in &active {
                 if alarm_bitmap_contains(&bitmap, onu_index) {
                     let count = self.lofi_counts.entry(onu_id).or_insert(0);
                     *count = count.saturating_add(1);
+                    println!(
+                        "[*] FSL alarm bitmap match: kind=lofi onu={onu_id} index={onu_index} count={count} word0={:#010x}",
+                        bitmap[0]
+                    );
                     if *count > 2 && !offline.iter().any(|&(id, _)| id == onu_id) {
                         offline.push((onu_id, "lofi"));
                     }
                 }
             }
         }
-        Ok(offline)
+        offline
     }
 
     fn require_initialized(&self) -> io::Result<()> {
@@ -462,7 +536,12 @@ impl<B: Bus> FslOltSession<B> {
                         "pinned ONU-ID outside hardware range",
                     )
                 })?;
-            if self.onus.values().any(|onu| onu.onu_index == index) {
+            if self
+                .onus
+                .values()
+                .chain(self.retired.values())
+                .any(|onu| onu.onu_index == index)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
                     "pinned ONU-ID already occupied",
@@ -471,7 +550,12 @@ impl<B: Bus> FslOltSession<B> {
             return Ok((index, id));
         }
         for onu_idx in 0..max_onus {
-            if self.onus.values().any(|onu| onu.onu_index == onu_idx) {
+            if self
+                .onus
+                .values()
+                .chain(self.retired.values())
+                .any(|onu| onu.onu_index == onu_idx)
+            {
                 continue;
             }
             let raw_id = u16::from(self.onu_id_offset) + onu_idx;
@@ -549,8 +633,13 @@ impl<B: Bus> FslOltSession<B> {
         checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
     ) -> io::Result<OltPollReport> {
         self.require_initialized()?;
-        let interrupts = poll_and_clear_pending(&mut self.mgmt.fsl)?;
+        let mut errors = Vec::new();
+        let interrupts = poll_and_clear_pending(&mut self.mgmt.fsl, |kind, error| {
+            errors.push((kind, "acknowledge", error));
+        })?;
         let mut report = OltPollReport {
+            errors,
+            offline: Vec::new(),
             interrupts,
             ploams: Vec::new(),
             flagged_ploams: 0,
@@ -559,12 +648,17 @@ impl<B: Bus> FslOltSession<B> {
 
         if report.interrupts.contains(&GponInterrupt::PloamRx) {
             for _ in 0..max_ploam_reads {
-                let Some(record) = self
-                    .mgmt
-                    .receive_ploam(self.config.rx_poll, checkpoint)
-                    .map_err(map_recv_err)?
-                else {
-                    break;
+                let record = match self.mgmt.receive_ploam(self.config.rx_poll, checkpoint) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => break,
+                    Err(error) => {
+                        report.errors.push((
+                            GponInterrupt::PloamRx,
+                            "receive",
+                            map_recv_err(error),
+                        ));
+                        break;
+                    }
                 };
                 let is_last = record.last;
                 if !record.stock_error_flag() {
@@ -580,20 +674,35 @@ impl<B: Bus> FslOltSession<B> {
 
         if report.interrupts.contains(&GponInterrupt::OmciRx) {
             for i in 0..max_omci_reads {
-                if i > 0 && (self.mgmt.fsl.read_register(SOFT_RDWR_OMCI_STA)? & 1) == 0 {
-                    break;
+                if i > 0 {
+                    match self.mgmt.fsl.read_register(SOFT_RDWR_OMCI_STA) {
+                        Ok(status) if status & 1 == 0 => break,
+                        Ok(_) => {}
+                        Err(error) => {
+                            report.errors.push((GponInterrupt::OmciRx, "status", error));
+                            break;
+                        }
+                    }
                 }
-                let Some(frame) = self
+                match self
                     .mgmt
                     .receive_omci_frame(self.config.rx_poll, checkpoint)
-                    .map_err(map_recv_err)?
-                else {
-                    break;
-                };
-                report.omci_frames.push(frame);
+                {
+                    Ok(Some(frame)) => report.omci_frames.push(frame),
+                    Ok(None) => break,
+                    Err(error) => {
+                        report
+                            .errors
+                            .push((GponInterrupt::OmciRx, "receive", map_recv_err(error)));
+                        break;
+                    }
+                }
             }
         }
 
+        report.offline = self.evaluate_alarm_interrupts(&report.interrupts, |kind, error| {
+            report.errors.push((kind, "read bitmap", error));
+        });
         Ok(report)
     }
 
@@ -617,34 +726,42 @@ impl<B: Bus> FslOltSession<B> {
         checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
     ) -> io::Result<ManagedOnu> {
         self.require_initialized()?;
-        if self.blacklist.contains(&(serial_number, rate)) {
+        // Stock `fslstack_black_list_find_entry` and `fslstack_white_list_find_entry`
+        // match by `(pon, sn)` regardless of ONU upstream rate; whitelist lookup
+        // also updates the stored ONU type when the ONU re-discovers at a new rate.
+        if self.blacklist.contains(&serial_number) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "ONU serial number and rate are blacklisted",
+                "ONU serial number is blacklisted",
             ));
         }
-        if self
-            .onus
-            .values()
-            .any(|onu| onu.serial_number == serial_number)
+        let existing = self.find_onu_by_sn(&serial_number);
+        if existing.is_some_and(|onu| onu.state == OnuState::Active)
+            || self
+                .retired
+                .values()
+                .any(|onu| onu.serial_number == serial_number)
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "duplicate ONU serial number",
             ));
         }
-        if !self.whitelist.contains(&(serial_number, rate)) {
-            if self.auto_whitelist {
-                self.whitelist.insert((serial_number, rate));
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "ONU serial number and rate are not whitelisted",
-                ));
-            }
+        if self.whitelist.contains_key(&serial_number) || self.auto_whitelist {
+            self.whitelist.insert(serial_number, rate);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "ONU serial number is not whitelisted",
+            ));
         }
 
-        let (onu_index, onu_id) = self.allocate_onu_slot(&serial_number)?;
+        // Stock `fslstack_gpon_add_onu_o3_process` updates rate registers and
+        // re-ranges in place if the ONU re-sends O3 SN before reaching Active.
+        let (onu_index, onu_id) = match existing {
+            Some(onu) => (onu.onu_index, onu.onu_id),
+            None => self.allocate_onu_slot(&serial_number)?,
+        };
         set_onu_upstream_rate_2p5g(
             &mut self.mgmt.fsl,
             onu_index,
@@ -667,6 +784,8 @@ impl<B: Bus> FslOltSession<B> {
             checkpoint,
         )?;
 
+        self.pending_port_id_acks
+            .retain(|entry| entry.onu_id != onu_id);
         let entry = ManagedOnu {
             onu_id,
             onu_index,
@@ -724,22 +843,16 @@ impl<B: Bus> FslOltSession<B> {
                 "ranged serial number does not match assigned ONU-ID",
             ));
         }
-        if self
-            .blacklist
-            .contains(&(existing.serial_number, existing.rate))
-        {
+        if self.blacklist.contains(&existing.serial_number) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "ONU serial number and rate are blacklisted",
+                "ONU serial number is blacklisted",
             ));
         }
-        if !self
-            .whitelist
-            .contains(&(existing.serial_number, existing.rate))
-        {
+        if !self.whitelist.contains_key(&existing.serial_number) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "ONU serial number and rate are not whitelisted",
+                "ONU serial number is not whitelisted",
             ));
         }
         if matches!(
@@ -938,6 +1051,23 @@ impl<B: Bus> FslOltSession<B> {
         Ok(report)
     }
 
+    /// Reads per-ONU upstream FEC enable state (`BMP_CFG_ONU_FEC_1G`) keyed by `onu_id`.
+    pub fn read_onu_us_fec_states(&mut self) -> io::Result<BTreeMap<u8, bool>> {
+        self.require_initialized()?;
+        let max_onus = self.config.init.max_onu_id.min(128) as u8;
+        let bitmap = read_onu_fec_bitmap(&mut self.mgmt.fsl, max_onus)?;
+        Ok(self
+            .onus
+            .iter()
+            .filter_map(|(&onu_id, onu)| {
+                bitmap
+                    .get(usize::from(onu.onu_index))
+                    .copied()
+                    .map(|enabled| (onu_id, enabled))
+            })
+            .collect())
+    }
+
     /// Toggles an ONU's upstream FEC bitmap bit (`BMP_CFG_ONU_FEC_1G`) and
     /// recalculates `GDBA_B_ALL_CFG.B_ALL_SET_THD`.
     pub fn set_onu_us_fec_and_recalc(
@@ -1004,7 +1134,40 @@ impl<B: Bus> FslOltSession<B> {
         checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
     ) -> io::Result<()> {
         self.require_initialized()?;
-        let onu = *self.onus.get(&onu_id).ok_or_else(|| {
+        if !self.retire_onu(onu_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "unknown ONU-ID in OLT session",
+            ));
+        }
+        self.cleanup_retired_onu(onu_id, extra_tconts, extra_gems, checkpoint)
+    }
+
+    /// Withdraw the slot before any fallible cleanup. Unconfirmed cleanup keeps
+    /// the slot and serial reserved until a fresh hardware session is created.
+    pub(super) fn retire_onu(&mut self, onu_id: u8) -> bool {
+        let Some(onu) = self.onus.remove(&onu_id) else {
+            return false;
+        };
+        self.retired.insert(onu_id, onu);
+        self.registrations.remove(&onu_id);
+        self.state_entered_at.remove(&onu_id);
+        self.losi_counts.remove(&onu_id);
+        self.lofi_counts.remove(&onu_id);
+        self.pending_port_id_acks
+            .retain(|entry| entry.onu_id != onu_id);
+        true
+    }
+
+    pub(super) fn cleanup_retired_onu(
+        &mut self,
+        onu_id: u8,
+        extra_tconts: &[u8],
+        extra_gems: &[u16],
+        checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.require_initialized()?;
+        let onu = *self.retired.get(&onu_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "unknown ONU-ID in OLT session")
         })?;
 
@@ -1052,12 +1215,7 @@ impl<B: Bus> FslOltSession<B> {
             self.base_b_all_set_thd,
             &self.config.gap_config,
         )?;
-        self.onus.remove(&onu_id);
-        self.state_entered_at.remove(&onu_id);
-        self.losi_counts.remove(&onu_id);
-        self.lofi_counts.remove(&onu_id);
-        self.pending_port_id_acks
-            .retain(|entry| entry.onu_id != onu_id);
+        self.retired.remove(&onu_id);
         Ok(())
     }
 }

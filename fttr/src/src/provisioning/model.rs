@@ -167,6 +167,7 @@ pub struct Device {
 #[derive(Clone)]
 pub struct ConnectionRequest {
     pub enabled: bool,
+    pub manage_periodic_inform: bool,
     pub defaults: bool,
     pub username: String,
     pub password: String,
@@ -176,13 +177,15 @@ pub struct ConnectionRequest {
 
 impl Default for ConnectionRequest {
     fn default() -> Self {
+        use fttr_api::uci_defaults::device;
         Self {
-            enabled: true,
-            defaults: true,
+            enabled: device::CONNECTION_REQUEST,
+            manage_periodic_inform: device::MANAGE_PERIODIC_INFORM,
+            defaults: device::CONNECTION_REQUEST_DEFAULTS,
             username: String::new(),
             password: String::new(),
             port: const {
-                match std::num::NonZeroU16::new(7547) {
+                match std::num::NonZeroU16::new(device::CONNECTION_REQUEST_PORT) {
                     Some(port) => port,
                     None => panic!("invalid CR port"),
                 }
@@ -204,7 +207,7 @@ impl ConnectionRequest {
     }
 
     pub fn effective_freshness(&self, configured: u64) -> u64 {
-        if self.enabled {
+        if self.enabled && self.manage_periodic_inform {
             configured.max(2 * 43200)
         } else {
             configured
@@ -214,6 +217,7 @@ impl ConnectionRequest {
     #[cfg(feature = "acs")]
     pub(crate) fn same_policy(&self, other: &Self) -> bool {
         self.enabled == other.enabled
+            && self.manage_periodic_inform == other.manage_periodic_inform
             && self.defaults == other.defaults
             && self.username == other.username
             && self.password == other.password

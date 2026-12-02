@@ -183,7 +183,10 @@ impl GdbaAllocConfig {
         }
         let gran = u64::from(granularity_8x);
         let (scale, max_kbps) = if is_2p5g {
-            (8u64, 2_500_000u64)
+            // Live GSPON (2.488G) testing on AN4121-AM showed GDBA max_bw >= 215_000
+            // triggers immediate LOSi/LOFi deactivations and 213_125 is marginal,
+            // whereas 156_250 (1.25 Gbps cap at 8x granularity=64) stays alarm-free.
+            (8u64, 1_250_000u64)
         } else {
             (16u64, 1_250_000u64)
         };
@@ -617,6 +620,30 @@ pub fn read_active_onu_count<B: Bus>(fsl: &mut Fsl<B>, max_onus: u8) -> io::Resu
     })?;
     mask_bitmap_bits(&mut words, max_onus);
     Ok(words.into_iter().map(|w| w.count_ones() as u16).sum())
+}
+
+/// Reads the per-ONU upstream FEC enable bitmap from `BMP_CFG_ONU_FEC_1G` (`0x633`).
+pub fn read_onu_fec_bitmap<B: Bus>(fsl: &mut Fsl<B>, max_onus: u8) -> io::Result<Vec<bool>> {
+    validate_max_onus(max_onus)?;
+    if max_onus == 0 {
+        return Ok(Vec::new());
+    }
+    let fec = fsl.read(
+        RegisterSpace::Register,
+        BMP_CFG_ONU_FEC_1G,
+        0,
+        ACTIVE_REG_WORDS,
+    )?;
+    let mut fec_words: [u32; ACTIVE_REG_WORDS] = fec.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected BMP_CFG_ONU_FEC_1G word count",
+        )
+    })?;
+    mask_bitmap_bits(&mut fec_words, max_onus);
+    Ok((0..usize::from(max_onus))
+        .map(|idx| ((fec_words[idx / 32] >> (idx % 32)) & 1) != 0)
+        .collect())
 }
 
 /// Returns `true` if any active ONU in `0..max_onus` has upstream FEC enabled in `BMP_CFG_ONU_FEC_1G` (`0x633`),

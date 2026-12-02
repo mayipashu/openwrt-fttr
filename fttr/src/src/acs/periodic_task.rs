@@ -1,7 +1,7 @@
 use super::{json, now, Server, State, Task, TaskState, Value};
 use crate::provisioning::model::ConnectionRequest;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Root {
     Igd,
     Device,
@@ -47,6 +47,7 @@ impl Authorization {
             object.remove("_omci_auth_epoch");
         }
         self.config.enabled
+            && self.config.manage_periodic_inform
             && self.config.credentials_available()
             && self
                 .config

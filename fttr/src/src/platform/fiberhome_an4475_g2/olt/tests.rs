@@ -19,8 +19,8 @@ fn stock_upstream_rate_metadata_is_decoded_and_unknown_values_rejected() {
 }
 use crate::platform::fiberhome_an4475_g2::{
     activation::{
-        read_alloc_offset_mode, BMP_CFG_RG_REQ, BMP_PLS_REQ, BMP_STA, BWMAP_CFG_BASIC,
-        PORTID_CFG_TAB, RSM_ALM, RSM_CFG_TCONT_CLR,
+        read_alloc_offset_mode, BMP_CFG_RG_REQ, BMP_CFG_UP_RATE_IND, BMP_PLS_REQ, BMP_STA,
+        BWMAP_CFG_BASIC, GPON_US_RATE_SEL_CFG, PORTID_CFG_TAB, RSM_ALM, RSM_CFG_TCONT_CLR,
     },
     downstream::{OMCI_CONTROL, OMCI_MEMORY, PLOAM_DATA as TX_PLOAM_DATA, PLOAM_INFO},
     gdba::{
@@ -139,6 +139,7 @@ struct SimBus {
     omci_tx_writes: Vec<(u32, Vec<u32>)>,
     portid_tab_writes: Vec<(u32, Vec<u32>)>,
     rx_ploams: VecDeque<[u32; 13]>,
+    fail_at: Option<(u8, u32)>,
 }
 
 impl SimBus {
@@ -159,6 +160,7 @@ impl SimBus {
             omci_tx_writes: Vec::new(),
             portid_tab_writes: Vec::new(),
             rx_ploams: VecDeque::new(),
+            fail_at: None,
         }
     }
 
@@ -217,6 +219,12 @@ impl Bus for SimBus {
     fn transfer(&mut self, tx: &[u8], rx: &mut [u8]) -> io::Result<()> {
         let op = tx[0] & 0x7;
         let addr = (u32::from(tx[0] >> 3) << 8) | u32::from(tx[1]);
+        if self.fail_at == Some((op, addr)) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "injected SPI fault",
+            ));
+        }
         let count = usize::from(tx[2] >> 4) + 1;
         let row = (u32::from(tx[2] & 0x0f) << 8) | u32::from(tx[3]);
 
@@ -732,18 +740,23 @@ fn blacklist_and_strict_whitelist_gate_discovery() {
     session.initialize(&mut no_sleep).expect("initialize");
 
     let sn = *b"TEST\x00\x00\x00\x33";
-    // Blacklist is keyed on (SN, rate), matching stock fslstack_black_list_find_entry.
-    session.add_to_blacklist(sn, OnuUpstreamRate::Rate1p25G);
-    assert_eq!(
-        session
-            .process_o3_sn_discovery(sn, OnuUpstreamRate::Rate1p25G, &mut no_sleep)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
+    // Blacklist is keyed on SN regardless of upstream rate, matching stock
+    // `fslstack_black_list_find_entry`.
+    session.add_to_blacklist(sn);
+    for rate in [OnuUpstreamRate::Rate1p25G, OnuUpstreamRate::Rate2p5G] {
+        assert_eq!(
+            session
+                .process_o3_sn_discovery(sn, rate, &mut no_sleep)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
     assert!(session.bus().ploam_tx_frames.is_empty());
+    assert!(session.remove_from_blacklist(sn));
 
-    // Strict whitelist mode rejects non-whitelisted (SN, rate) until explicitly added.
+    // Strict whitelist mode rejects non-whitelisted SN until explicitly added,
+    // and updates the stored whitelist rate when the ONU discovers at another rate.
     session.set_auto_whitelist(false);
     assert_eq!(
         session
@@ -752,11 +765,57 @@ fn blacklist_and_strict_whitelist_gate_discovery() {
             .kind(),
         io::ErrorKind::PermissionDenied
     );
-    session.add_to_whitelist(sn, OnuUpstreamRate::Rate2p5G);
+    session.add_to_whitelist(sn, OnuUpstreamRate::Rate1p25G);
     let onu = session
         .process_o3_sn_discovery(sn, OnuUpstreamRate::Rate2p5G, &mut no_sleep)
-        .expect("whitelisted 2.5G ONU allowed");
+        .expect("whitelisted SN allowed across rate change");
     assert_eq!(onu.state, OnuState::Ranging);
+    assert_eq!(onu.rate, OnuUpstreamRate::Rate2p5G);
+    assert_eq!(
+        session.whitelisted_rate(sn),
+        Some(OnuUpstreamRate::Rate2p5G)
+    );
+}
+
+#[test]
+fn o3_rediscovery_mid_activation_updates_rate_and_reranges() {
+    let mut cfg = OltSessionConfig::default();
+    cfg.init.max_onu_id = 16;
+    let mut session = FslOltSession::new(SimBus::new(), cfg);
+    session.initialize(&mut no_sleep).expect("initialize");
+
+    let sn = *b"TEST\x00\x00\x00\x77";
+    // Start O3 at 1.25G -> advance to AwaitingPortIdAck (O4 sent).
+    let onu = session
+        .process_o3_sn_discovery(sn, OnuUpstreamRate::Rate1p25G, &mut no_sleep)
+        .expect("initial O3 1.25G");
+    assert_eq!(onu.onu_id, 0);
+    assert_eq!(session.bus().regs[&GPON_US_RATE_SEL_CFG][0] & 1, 0);
+    assert_eq!(session.bus().regs[&BMP_CFG_UP_RATE_IND][0] & 1, 0);
+
+    let pending = session
+        .process_o4_o5_activation(onu.onu_id, &sn, 0x200, &mut no_sleep)
+        .expect("O4 1.25G");
+    assert_eq!(pending.state, OnuState::AwaitingPortIdAck);
+    assert_eq!(session.pending_port_id_acks().len(), 1);
+
+    // Before Configure_Port_ID ACK arrives, ONU re-sends O3 SN at 2.5G (GPON_SYM).
+    let rediscovered = session
+        .process_o3_sn_discovery(sn, OnuUpstreamRate::Rate2p5G, &mut no_sleep)
+        .expect("O3 rediscovery mid-activation switching to 2.5G");
+    assert_eq!(rediscovered.onu_id, 0);
+    assert_eq!(rediscovered.state, OnuState::Ranging);
+    assert_eq!(rediscovered.rate, OnuUpstreamRate::Rate2p5G);
+    assert!(session.pending_port_id_acks().is_empty());
+    assert_eq!(session.bus().regs[&GPON_US_RATE_SEL_CFG][0] & 1, 1);
+    assert_eq!(session.bus().regs[&BMP_CFG_UP_RATE_IND][0] & 1, 1);
+
+    // O4 now computes 2.5G EqD and OMCC ds_tail_flag = 1.
+    let pending_2p5 = session
+        .process_o4_o5_activation(0, &sn, 0x200, &mut no_sleep)
+        .expect("O4 2.5G");
+    assert_eq!(pending_2p5.eqd, (0x200 >> 1) + 0x18);
+    assert_eq!(session.pending_port_id_acks().len(), 1);
 }
 
 #[test]
@@ -790,14 +849,11 @@ fn alarm_interrupts_respect_stock_losi_lofi_and_dying_gasp_thresholds() {
         .insert(GPON_LOSI_ALM, vec![1 << onu.onu_index, 0, 0, 0]);
     for _ in 0..5 {
         assert!(session
-            .evaluate_alarm_interrupts(&[GponInterrupt::Losi])
-            .unwrap()
+            .evaluate_alarm_interrupts(&[GponInterrupt::Losi], |_, err| panic!("{err}"))
             .is_empty());
     }
     assert_eq!(
-        session
-            .evaluate_alarm_interrupts(&[GponInterrupt::Losi])
-            .unwrap(),
+        session.evaluate_alarm_interrupts(&[GponInterrupt::Losi], |_, err| panic!("{err}")),
         vec![(0, "losi")]
     );
 
@@ -808,14 +864,11 @@ fn alarm_interrupts_respect_stock_losi_lofi_and_dying_gasp_thresholds() {
         .insert(GPON_LOFI_ALM, vec![1 << onu.onu_index, 0, 0, 0]);
     for _ in 0..2 {
         assert!(session
-            .evaluate_alarm_interrupts(&[GponInterrupt::Lofi])
-            .unwrap()
+            .evaluate_alarm_interrupts(&[GponInterrupt::Lofi], |_, err| panic!("{err}"))
             .is_empty());
     }
     assert_eq!(
-        session
-            .evaluate_alarm_interrupts(&[GponInterrupt::Lofi])
-            .unwrap(),
+        session.evaluate_alarm_interrupts(&[GponInterrupt::Lofi], |_, err| panic!("{err}")),
         vec![(0, "lofi")]
     );
 
@@ -825,11 +878,20 @@ fn alarm_interrupts_respect_stock_losi_lofi_and_dying_gasp_thresholds() {
         .regs
         .insert(GPON_DYING_GASP_ALM, vec![1 << onu.onu_index, 0, 0, 0]);
     assert_eq!(
-        session
-            .evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp])
-            .unwrap(),
+        session.evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp], |_, err| panic!("{err}")),
         vec![(0, "dying_gasp")]
     );
+}
+
+fn active_onu(id: u8, sn: [u8; 8]) -> ManagedOnu {
+    ManagedOnu {
+        onu_id: id,
+        onu_index: u16::from(id),
+        serial_number: sn,
+        rate: OnuUpstreamRate::Rate1p25G,
+        eqd: 0,
+        state: OnuState::Active,
+    }
 }
 
 #[test]
@@ -838,14 +900,6 @@ fn a_latched_dying_gasp_bit_fires_once_and_never_kills_a_reused_slot() {
     cfg.init.max_onu_id = 16;
     let mut session = FslOltSession::new(SimBus::new(), cfg);
     session.initialize(&mut no_sleep).expect("initialize");
-    let active_onu = |id: u8, sn: [u8; 8]| ManagedOnu {
-        onu_id: id,
-        onu_index: u16::from(id),
-        serial_number: sn,
-        rate: OnuUpstreamRate::Rate1p25G,
-        eqd: 0,
-        state: OnuState::Active,
-    };
 
     // First occupant sends DyingGasp and is deactivated.
     session
@@ -856,9 +910,7 @@ fn a_latched_dying_gasp_bit_fires_once_and_never_kills_a_reused_slot() {
         .regs
         .insert(GPON_DYING_GASP_ALM, vec![1, 0, 0, 0]);
     assert_eq!(
-        session
-            .evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp])
-            .unwrap(),
+        session.evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp], |_, err| panic!("{err}")),
         vec![(0, "dying_gasp")]
     );
     session
@@ -874,10 +926,95 @@ fn a_latched_dying_gasp_bit_fires_once_and_never_kills_a_reused_slot() {
     for _ in 0..3 {
         assert!(
             session
-                .evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp])
-                .unwrap()
+                .evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp], |_, err| panic!("{err}"))
                 .is_empty(),
             "a stale latched bit must not deactivate the new occupant"
         );
     }
+}
+
+#[test]
+fn failed_cleanup_withdraws_onu_and_quarantines_slot_and_serial() {
+    let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
+    session.initialize(&mut no_sleep).unwrap();
+    let serial_number = *b"TEST\x00\x00\x00\x44";
+    session.onus.insert(0, active_onu(0, serial_number));
+    session.bus_mut().fail_at = Some((1, GDBA_TAB_REQ_CFG));
+    assert!(session.deactivate_onu(0, &[], &[], &mut no_sleep).is_err());
+    assert!(session.onu(0).is_none());
+    assert!(session.has_pending_cleanup());
+    assert!(session
+        .process_o3_sn_discovery(serial_number, OnuUpstreamRate::Rate1p25G, &mut no_sleep)
+        .is_err());
+    assert_ne!(
+        session
+            .allocate_onu_slot(b"TEST\x00\x00\x00\x55")
+            .unwrap()
+            .0,
+        0
+    );
+}
+
+#[test]
+fn receive_and_ack_failures_preserve_unrelated_frames_and_alarms() {
+    for (failure, phase) in [
+        ((1, PLOAM_RX_INT), "acknowledge"),
+        ((2, RX_PLOAM_DATA), "receive"),
+    ] {
+        let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
+        session.initialize(&mut no_sleep).unwrap();
+        session
+            .onus
+            .insert(0, active_onu(0, *b"TEST\x00\x00\x00\x44"));
+        let bus = session.bus_mut();
+        bus.regs.insert(NNI_INT_MASK, vec![1]);
+        bus.regs.insert(GPON_INT_MASK, vec![1 << 5]);
+        bus.regs.insert(GPON_INT, vec![1 << 5]);
+        bus.regs.insert(GPON_DYING_GASP_ALM, vec![1, 0, 0, 0]);
+        bus.push_rx_ploam(encode_rx_ploam_words(&[0; 13], 0));
+        let payload = [0x5a; 48];
+        bus.push_rx_omci(0, 0, &payload);
+        bus.fail_at = Some(failure);
+        let report = session.poll_once(16, 16, &mut no_sleep).unwrap();
+        assert!(report.ploams.is_empty());
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(
+            (report.errors[0].0, report.errors[0].1),
+            (GponInterrupt::PloamRx, phase)
+        );
+        assert_eq!(report.omci_frames[0].payload, payload);
+        assert_eq!(report.offline, vec![(0, "dying_gasp")]);
+    }
+}
+
+#[test]
+fn reused_slot_rejects_the_old_generation_even_for_the_same_serial() {
+    use crate::controller::service::State;
+    use crate::platform::fiberhome_an4475_g2::runtime::{checked_epoch, live_registration};
+    let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
+    session.initialize(&mut no_sleep).unwrap();
+    let onu = active_onu(0, *b"TEST\x00\x00\x00\x44");
+    let serial = "TEST00000044";
+    session.onus.insert(0, onu);
+    session.publish_registration(0, 3);
+    let first_epoch = session.registration_epoch(0).unwrap();
+    let mut states = BTreeMap::from([(
+        0,
+        State {
+            generation: 3,
+            ..State::default()
+        },
+    )]);
+    assert!(live_registration(&session, 0, serial, 3, &states).is_ok());
+    session.deactivate_onu(0, &[], &[], &mut no_sleep).unwrap();
+    session.onus.insert(0, onu);
+    assert_eq!(session.registration_epoch(0), None);
+    assert!(live_registration(&session, 0, serial, 3, &states).is_err());
+    session.publish_registration(0, 4);
+    assert_ne!(session.registration_epoch(0), Some(first_epoch));
+    assert!(checked_epoch(&session, 0, Some(first_epoch)).is_err());
+    assert!(live_registration(&session, 0, serial, 3, &states).is_err());
+    states.get_mut(&0).unwrap().generation = 4;
+    assert!(live_registration(&session, 0, serial, 4, &states).is_ok());
+    assert!(live_registration(&session, 0, "TEST00000055", 4, &states).is_err());
 }

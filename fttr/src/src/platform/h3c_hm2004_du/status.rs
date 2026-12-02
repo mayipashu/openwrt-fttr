@@ -10,7 +10,7 @@ pub(super) fn snapshot(
         services,
         sources,
         crate::platform::status::Hardware {
-            switch_port_count: 16,
+            downstream: crate::platform::openwrt::network::status(),
             supports_pinning: true,
             ranging_source: |id| {
                 format!(
@@ -19,7 +19,8 @@ pub(super) fn snapshot(
                 )
             },
             has_pon_mac_fec: true,
-            data_path: super::dataplane::data_path,
+            onu_us_fec: std::collections::BTreeMap::new(),
+            data_path: &super::dataplane::data_path,
             fpga_status: super::firmware::get_fpga_status().to_string(),
             pon_mac: Some(super::pon_mac::snapshot()),
             optical_transceiver: super::fmcs::get_optical_status(),

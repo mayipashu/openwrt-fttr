@@ -13,11 +13,11 @@ use super::activation::{clear_offline_hardware, RangingSession};
 use crate::ipc::{self, SubDevice};
 use crate::model::IpcResponse;
 use crate::platform::context::PlatformContext;
+use crate::platform::openwrt::network;
 use crate::platform::h3c_hm2004_du::{
     calibration as optical_calibration, diagnostics as fpga_diag, firmware as fpga, fmcs as bosa,
 };
-use crate::pon_engine::ploam::OnuState;
-use crate::pon_engine::ploam::PloamFrame;
+use crate::pon_engine::ploam::{OnuState, PloamFrame, PLOAM_REQUEST_PASSWORD, PLOAM_UPSTREAM_PASSWORD};
 use crate::pon_engine::PonEngine;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -133,8 +133,11 @@ impl RecoveryBackoff {
     }
 }
 
-fn setup_bridge() -> io::Result<()> {
-    crate::platform::openwrt::network::setup_bridge(&super::RESOURCES, "br-lan")
+fn is_downstream_port(iface: &str, _: u8) -> bool {
+    // FMCS links its driver-created netdevs as uppers of the shared NNI.
+    // Exclude standard VLAN devices (e.g. leftovers from another platform).
+    std::path::Path::new(&format!("/sys/class/net/fttr0/upper_{iface}")).exists()
+        && !std::path::Path::new(&format!("/proc/net/vlan/{iface}")).exists()
 }
 
 fn start_ipc_server(
@@ -306,7 +309,7 @@ pub(crate) fn ipc_handler(
 ) -> impl Fn(std::os::unix::net::UnixStream, &str) + Send + Sync + 'static {
     move |mut stream, line| {
         if line == "BRIDGE SETUP" {
-            let response = match setup_bridge() {
+            let response = match network::setup_bridge() {
                 Ok(()) => serde_json::json!({"status":"success"}),
                 Err(error) => serde_json::json!({"status":"error","error":error.to_string()}),
             };
@@ -525,7 +528,9 @@ fn initialize_hardware(stopping: &AtomicBool) -> io::Result<OpticalState> {
                     .map_err(|error| io::Error::other(error.to_string())),
             );
             applied?;
-            setup_bridge()?;
+            if let Err(error) = network::prepare_management(&super::RESOURCES) {
+                eprintln!("[-] FTTR management interfaces: {error}");
+            }
             for &id in crate::platform::h3c_hm2004_du::RESOURCES.onu_ids {
                 clear_offline_hardware(id)?;
             }
@@ -566,6 +571,13 @@ async fn run_async(platform: PlatformContext) {
     crate::provisioning::start(pon_engine.clone());
     let hardware_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
+    network::start(
+        network::PortActivation::BridgeService,
+        &super::RESOURCES,
+        is_downstream_port,
+        hardware_ready.clone(),
+        stopping.clone(),
+    );
     let (optical_requests, optical_receiver) = mpsc::sync_channel(2);
     let shutdown = OpticalClient {
         platform,
@@ -807,7 +819,7 @@ async fn run_async(platform: PlatformContext) {
                         if *allocated && !*confirmed {
                             // Request_Password is downstream ID 09 (upstream
                             // Password is 02). Keep strict validation on replies.
-                            let frame = PloamFrame::new(*id, 9, [0; 10]);
+                            let frame = PloamFrame::new(*id, PLOAM_REQUEST_PASSWORD, [0; 10]);
                             if bosa::send_ploam_msg(&frame.to_bytes()).is_ok() {
                                 tx_ok += 1;
                             } else {
@@ -844,27 +856,38 @@ async fn run_async(platform: PlatformContext) {
                     }
                 }
 
-                // Poll for incoming PLOAM frames
-                if let Ok(rx_data) = bosa::recv_ploam_msg() {
-                    if !rx_data.is_empty() {
-                        rx_frames += 1;
-                        // Upstream 04 is No message, not a ranging/error frame.
-                        if rx_data.get(1) != Some(&4)
-                            || last_idle_sample.elapsed() >= Duration::from_secs(30)
-                        {
-                            println!("[*] Upstream PLOAM raw: {:02X?}", rx_data);
-                            if rx_data.get(1) == Some(&4) {
-                                last_idle_sample = Instant::now();
-                            }
+                // Drain a bounded batch before issuing any authentication request:
+                // a Password already in the software FIFO is not its response.
+                let mut ploam_rx_drained = false;
+                for _ in 0..16 {
+                    let Ok(rx_data) = bosa::recv_ploam_msg() else {
+                        rx_errors += 1;
+                        break;
+                    };
+                    if rx_data.is_empty() {
+                        ploam_rx_drained = true;
+                        break;
+                    }
+                    rx_frames += 1;
+                    // Keep the Password payload out of logs even on CRC failure.
+                    if rx_data.get(1) != Some(&PLOAM_UPSTREAM_PASSWORD)
+                        && (rx_data.get(1) != Some(&4) || last_idle_sample.elapsed() >= Duration::from_secs(30))
+                    {
+                        println!("[*] Upstream PLOAM raw: {:02X?}", rx_data);
+                        if rx_data.get(1) == Some(&4) {
+                            last_idle_sample = Instant::now();
                         }
                     }
-                    if PloamFrame::from_bytes(&rx_data).is_some() {
+                    if let Some(frame) = PloamFrame::from_bytes(&rx_data) {
                         rx_valid += 1;
                         if let Some(session) = ranging.as_mut() {
                             session.observe(&rx_data, Instant::now());
                         }
                         if let Some(session) = online.get_mut(&rx_data[0]) {
                             session.observe(&rx_data, Instant::now());
+                            if frame.message_id == PLOAM_UPSTREAM_PASSWORD {
+                                services.observe_password(&frame);
+                            }
                         }
                         let msg_id = rx_data[1];
                         if msg_id == 0x01 && rx_data[0] == 0xff && ranging.is_none() {
@@ -958,7 +981,7 @@ async fn run_async(platform: PlatformContext) {
                             } else if !*confirmed
                                 && rx_data[0] == *id
                                 && ranged.is_some()
-                                && (msg_id == 2
+                                && (msg_id == PLOAM_UPSTREAM_PASSWORD
                                     || (*allocated
                                         && msg_id == 9
                                         && rx_data[2] == 0x0e
@@ -979,11 +1002,9 @@ async fn run_async(platform: PlatformContext) {
                                 // Data-plane carrier still requires separate hardware evidence.
                             }
                         }
-                    } else if !rx_data.is_empty() {
+                    } else {
                         rx_bad_crc_or_length += 1;
                     }
-                } else {
-                    rx_errors += 1;
                 }
 
                 if let Some(RangingSession {
@@ -1039,7 +1060,6 @@ async fn run_async(platform: PlatformContext) {
                     println!("[+] ONU {id} moved to independent online set; discovery remains enabled (online={})", online.len());
                 }
                 let expired: Vec<_> = online
-                    // Authentication changes cancel workers without disturbing PLOAM.
                     .iter()
                     .filter(|(_, session)| session.expired(Instant::now()))
                     .map(|(&id, _)| id)
@@ -1052,7 +1072,11 @@ async fn run_async(platform: PlatformContext) {
                     pending_cleanup.insert(id);
                     println!("[-] ONU {id} online evidence expired; independent cleanup scheduled");
                 }
+                // Authentication changes cancel workers without disturbing PLOAM.
                 services.refresh_auth();
+                if ploam_rx_drained {
+                    services.poll_password_requests();
+                }
                 if let Some(session) = ranging.as_ref().filter(|s| s.expired(Instant::now())) {
                     let id = session.id;
                     println!("[-] ONU {id} activation expired (confirmed={}); revoke O5/EqD and re-register", session.confirmed);

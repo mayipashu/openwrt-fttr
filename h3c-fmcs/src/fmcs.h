@@ -112,6 +112,15 @@ enum fmcs_fpga_status {
 #define FMCS_SPI_CMD_READ_RESP    0x50
 
 #define FMCS_MAX_FTTR_PORTS 16
+
+/* Number of downstream fttrX netdevs created at probe time. */
+#ifndef FMCS_ACTIVE_FTTR_PORTS
+#define FMCS_ACTIVE_FTTR_PORTS FMCS_MAX_FTTR_PORTS
+#endif
+#if FMCS_ACTIVE_FTTR_PORTS < 1 || FMCS_ACTIVE_FTTR_PORTS > FMCS_MAX_FTTR_PORTS
+#error "FMCS_ACTIVE_FTTR_PORTS must be between 1 and FMCS_MAX_FTTR_PORTS"
+#endif
+
 #define FMCS_FPGA_TRANSPORT_VID_BASE 0x100
 #define FMCS_PORT_TO_FPGA_VID(port)  ((u16)(FMCS_FPGA_TRANSPORT_VID_BASE + (port) - 1))
 #define FMCS_PLOAM_RX_DEPTH 64

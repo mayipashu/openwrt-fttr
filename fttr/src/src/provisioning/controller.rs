@@ -108,6 +108,9 @@ struct AcsExecution {
     capabilities: crate::cwmp::runtime::Discovery,
     index: usize,
     task: Option<u64>,
+    last_rpc: Option<u64>,
+    plan_reads: Option<parameters::PlanReads>,
+    plan_batch_disabled: bool,
     roots: Vec<String>,
     writable: BTreeSet<String>,
     changes: Vec<Parameter>,
@@ -1177,6 +1180,123 @@ mod tests {
     }
     fn readback(value: &str) -> Value {
         json!({"state":"completed","result":{"parameters":[{"name":"InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID","value":value}]}})
+    }
+    #[test]
+    #[cfg(all(feature = "device-hwtc", feature = "device-hl202"))]
+    fn only_readonly_plan_with_current_names_skips_gpn_and_still_uses_live_gpv() {
+        use crate::cwmp::runtime::{tests as discovery, Discovery};
+
+        let mut capabilities = Discovery::new("auto");
+        discovery::run(&mut capabilities, discovery::identity(91), false);
+        for (apply, revision, missing, expected) in [
+            (false, 7, false, OperationPhase::Reading),
+            (false, 8, false, OperationPhase::Discovering),
+            (false, 7, true, OperationPhase::Discovering),
+            (true, 7, false, OperationPhase::Discovering),
+        ] {
+            let mut op = operation(OperationPhase::Waiting, false);
+            op.apply = apply;
+            op.task = None;
+            op.capabilities = capabilities.clone();
+            if missing {
+                op.device.items[0].parameters[0].name.push_str("Missing");
+            }
+            responses(vec![
+                json!({"busy":false,"tree_revision":revision}),
+                json!({"id":2}),
+                readback("actual"),
+            ]);
+            advance(&mut op, true);
+            assert_eq!(op.stage, expected);
+            RPC.with(|r| {
+                let sent = &r.borrow().1;
+                assert_eq!(sent.len(), 2);
+                if expected == OperationPhase::Reading {
+                    assert_eq!(sent[1]["method"], "GetParameterValues");
+                    assert_eq!(sent[1]["args"]["names"], json!([discovery::SSID]));
+                } else {
+                    assert_eq!(sent[1]["method"], "GetParameterNames");
+                }
+            });
+            if expected == OperationPhase::Reading {
+                advance(&mut op, true);
+                assert_eq!(op.results["wifi"]["state"], "drift");
+            }
+        }
+        crate::cwmp::cache::invalidate_record("HWTC0000005B");
+    }
+    #[test]
+    #[cfg(all(feature = "device-hwtc", feature = "device-hl202"))]
+    fn plan_batches_only_ready_ssids_and_retries_invalid_replies_individually() {
+        use crate::cwmp::runtime::{tests as discovery, Discovery};
+
+        const OTHER: &str = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.2.SSID";
+        let mut capabilities = Discovery::new("auto");
+        discovery::run_with_names(&mut capabilities, discovery::identity(91), false, &[OTHER]);
+        let old = json!({"name":discovery::SSID,"value":"old"});
+        let matching = json!({"name":OTHER,"value":"wanted"});
+        let available = json!({"busy":false,"tree_revision":7});
+        let reply = |epoch, parameters: Vec<Value>| json!({"state":"completed","tree_revision":epoch,"result":{"parameters":parameters}});
+        for (valid, combined) in [
+            (true, reply(7, vec![matching.clone(), old.clone()])),
+            (false, reply(7, vec![old.clone()])),
+            (false, reply(7, vec![old.clone(), old.clone()])),
+            (false, reply(8, vec![old.clone(), matching.clone()])),
+            (
+                false,
+                json!({"state":"fault","result":{"fault_code":"9005"}}),
+            ),
+        ] {
+            let mut op = operation(OperationPhase::Waiting, false);
+            op.apply = false;
+            op.task = None;
+            op.capabilities = capabilities.clone();
+            let mut second = op.item().clone();
+            second.id = "second".into();
+            second.parameters[0].name = OTHER.into();
+            // An overlapping name belongs to both items but must be sent once.
+            let mut shared = op.item().parameters[0].clone();
+            shared.value = "old".into();
+            second.parameters.push(shared);
+            op.device.items.push(second);
+            let mut barrier = op.item().clone();
+            barrier.kind = ItemKind::PortBinding;
+            barrier.id = "binding".into();
+            op.device.items.push(barrier);
+
+            responses(vec![
+                available.clone(),
+                json!({"id":2}),
+                combined,
+                available.clone(),
+                json!({"id":3}),
+                readback("old"),
+            ]);
+            advance(&mut op, true);
+            advance(&mut op, true);
+            RPC.with(|r| {
+                let sent = &r.borrow().1;
+                assert_eq!(sent[1]["method"], "GetParameterValues");
+                assert_eq!(sent[1]["args"]["names"], json!([discovery::SSID, OTHER]));
+            });
+            if valid {
+                assert_eq!(op.index, 2);
+                assert_eq!(op.results["wifi"]["state"], "drift");
+                assert_eq!(op.results["second"]["state"], "verified");
+                assert_eq!(op.results["second"]["task_id"], 2);
+            } else {
+                assert_eq!(op.index, 0);
+                assert!(op.results.is_empty());
+                advance(&mut op, true);
+                advance(&mut op, true);
+                assert_eq!(op.index, 1);
+                assert_eq!(op.results["wifi"]["state"], "drift");
+                RPC.with(|r| {
+                    assert_eq!(r.borrow().1[4]["args"]["names"], json!([discovery::SSID]))
+                });
+            }
+        }
+        crate::cwmp::cache::invalidate_record("HWTC0000005B");
     }
     #[test]
     #[cfg_attr(not(feature = "device-hl202"), ignore = "requires HL202 contract")]

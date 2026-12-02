@@ -387,6 +387,8 @@ fn project(
                 hardware_version: nonempty(&onu.hardware_version),
                 firmware_version: nonempty(&onu.firmware_version),
                 registration: Some(onu.state),
+                pon_mode: onu.pon_mode,
+                upstream_phy_rate_gbps: onu.upstream_phy_rate_gbps,
                 business: Some(onu.business_status),
                 management: onu.management,
                 provisioning: onu.provisioning,
@@ -432,6 +434,8 @@ fn project(
                     hardware_version: None,
                     firmware_version: None,
                     registration: None,
+                    pon_mode: None,
+                    upstream_phy_rate_gbps: None,
                     business: None,
                     management: None,
                     provisioning: None,
@@ -579,7 +583,7 @@ fn collect_clients(
         })
         .collect();
     let learned = if !eligible.is_empty() {
-        crate::provisioning::link_identity::discover(onus, onu_interfaces).ok()
+        crate::provisioning::link_identity::observe(onus, onu_interfaces).ok()
     } else {
         None
     };
@@ -605,8 +609,8 @@ fn collect_clients(
             .into(),
         ),
     });
-    for (mac, sn) in learned.unwrap_or_default() {
-        if let (Some(mac), Some(parent)) = (normalize_mac(&mac), node_by_sn.get(&sn)) {
+    for (mac, link) in learned.unwrap_or_default() {
+        if let (Some(mac), Some(parent)) = (normalize_mac(&mac), node_by_sn.get(&link.onu_serial)) {
             if excluded.contains(&mac) {
                 continue;
             }
@@ -622,8 +626,13 @@ fn collect_clients(
                     source: "bridge.fdb".into(),
                     interface: onus
                         .iter()
-                        .find(|(_, serial)| **serial == sn)
+                        .find(|(_, serial)| **serial == link.onu_serial)
                         .and_then(|(id, _)| onu_interfaces.get(id).cloned()),
+                    bridge_learning: Some(TopologyBridgeLearning {
+                        bridge: link.bridge,
+                        age_seconds: link.age_seconds,
+                    }),
+                    wifi: None,
                 });
         }
     }

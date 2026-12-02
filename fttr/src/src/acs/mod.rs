@@ -3,8 +3,10 @@ mod actor;
 mod dispatch;
 mod endpoint;
 mod http;
+mod intent;
 mod listener;
 mod policy;
+mod recovery;
 mod resources;
 mod retention;
 mod session;
@@ -74,6 +76,8 @@ struct Device {
     #[serde(default)]
     endpoint_id: String,
     inform: Value,
+    #[serde(skip)]
+    tree_revision: u64,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
@@ -83,11 +87,19 @@ struct State {
     dispatch: dispatch::Dispatcher,
     devices: BTreeMap<String, Device>,
     tasks: BTreeMap<u64, Task>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    intents: BTreeMap<u64, intent::Intent>,
     #[serde(default)]
     results: BTreeMap<u64, retention::ResultInfo>,
     next_id: u64,
     #[serde(skip)]
     sessions: BTreeMap<String, (String, String, u64)>,
+    #[serde(skip)]
+    live_sessions: BTreeMap<String, std::time::Instant>,
+    #[serde(skip)]
+    followups: BTreeMap<String, session::PendingFollowup>,
+    #[serde(skip)]
+    recovery: recovery::Recovery,
     #[serde(skip)]
     load_failure: Option<String>,
     #[serde(skip)]
@@ -118,6 +130,8 @@ struct TaskMetadata<'a> {
     #[serde(flatten)]
     result_info: Option<&'a retention::ResultInfo>,
     queue_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree_revision: Option<u64>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathPolicy {
@@ -156,7 +170,7 @@ fn init() -> Arc<Server> {
                 state: Arc::new(Mutex::new(state)),
                 enabled,
                 listen: String::new(),
-                path: "/cwmp".into(),
+                path: fttr_api::uci_defaults::acs::PATH.into(),
                 path_policy: Arc::new(Mutex::new(PathPolicy::default())),
                 state_file,
                 auth: (!config.acs_username.is_empty())
@@ -307,7 +321,7 @@ impl Server {
                 json!({"compiled":true, "enabled":enabled, "listen":self.listen, "path":self.path, "endpoint_id":self.endpoint_id, "active_endpoint_ids":active_endpoint_ids, "auth":self.auth.is_some(), "devices":state.devices.len(), "tasks":state.tasks.len(), "response_bytes":state.budget.used(), "response_budget":resources::RESULT_BYTES, "resources":resources, "waiting_capacity":state.tasks.keys().filter(|id| state.waiting_capacity(**id)).count(), "http_requests":self.requests.load(Ordering::Relaxed), "error":self.failure.lock().unwrap().clone()})
             }
             Command::Devices => {
-                json!({"devices":state.devices,"connection_requests":state.connection_requests,"periodic_inform":state.periodic_inform})
+                json!({"devices":state.devices,"connection_requests":state.connection_requests,"periodic_inform":state.periodic_inform,"write_observations":state.recovery.observations})
             }
             Command::ResetDeviceTasks { device } => {
                 if device.is_empty() {
@@ -319,7 +333,14 @@ impl Server {
                 json!({"reset":true})
             }
             Command::Busy { device } => {
-                json!({"busy":state.tasks.values().any(|t| t.device == device && t.state.is_active())})
+                let busy = state
+                    .tasks
+                    .values()
+                    .any(|t| t.device == device && t.state.is_active());
+                let revision = (internal && !busy)
+                    .then(|| state.tree_revision(&device))
+                    .flatten();
+                json!({"busy":busy,"tree_revision":revision})
             }
             Command::Queue {
                 device,
@@ -393,6 +414,7 @@ pub(crate) fn observations() -> (
         return (Default::default(), listener);
     }
     state.expire();
+    let at = std::time::Instant::now();
     let devices = state
         .devices
         .iter()
@@ -410,11 +432,19 @@ pub(crate) fn observations() -> (
                     boot,
                     endpoint_id: device.endpoint_id.clone(),
                     last_inform: device.last_inform,
+                    acs_wake: state
+                        .connection_requests
+                        .get(id)
+                        .and_then(|status| status.view(&device.endpoint_id, at)),
                 },
             )
         })
         .collect();
     (devices, listener)
+}
+
+pub(crate) fn finish_followup(device: &str, task: u64) {
+    init().state.lock().unwrap().finish_followup(device, task);
 }
 
 pub fn transact(command: crate::cwmp::transport::Command) -> crate::cwmp::transport::Reply {
@@ -437,6 +467,7 @@ pub fn transact(command: crate::cwmp::transport::Command) -> crate::cwmp::transp
                         created: task.created,
                         sent: task.sent,
                         result_info: state.results.get(&id),
+                        tree_revision: state.results.get(&id).and_then(|info| info.tree_revision),
                         queue_state: if state.waiting_capacity(id) {
                             "waiting_capacity"
                         } else if task.state == TaskState::Queued {

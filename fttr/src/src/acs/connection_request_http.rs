@@ -13,12 +13,15 @@ use std::time::Duration;
 pub(super) enum Outcome {
     Accepted { http_status: u16 },
     Rejected { http_status: u16 },
+    AuthenticationRejected { http_status: u16 },
+    DigestChallengeUnavailable { http_status: u16 },
     InvalidUrl,
     MissingCredentials,
     DefaultCredentialsUnavailable,
     TransportError,
     ResponseTooLarge,
     Requesting,
+    Superseded,
     Unauthenticated,
 }
 
@@ -78,10 +81,14 @@ impl Target {
 
 #[cfg(test)]
 pub(super) fn request(target: &Target, credentials: &ConnectionRequest) -> Outcome {
-    crate::runtime::block_on(request_async(target, credentials))
+    crate::runtime::block_on(request_async(target, credentials, |_| true))
 }
 
-pub(super) async fn request_async(target: &Target, credentials: &ConnectionRequest) -> Outcome {
+pub(super) async fn request_async(
+    target: &Target,
+    credentials: &ConnectionRequest,
+    allowed: impl FnMut(bool) -> bool,
+) -> Outcome {
     if credentials.defaults {
         return Outcome::DefaultCredentialsUnavailable;
     }
@@ -92,12 +99,11 @@ pub(super) async fn request_async(target: &Target, credentials: &ConnectionReque
     {
         return Outcome::MissingCredentials;
     }
-    let mut address = target.address;
-    address.set_port(credentials.port.get());
+    let address = target.clone().effective(credentials).address;
     let url = format!("{}://{}{}", target.scheme, address, target.suffix);
     tokio::time::timeout(
         Duration::from_secs(5),
-        exchange(&url, &target.suffix, credentials),
+        exchange(&url, &target.suffix, credentials, allowed),
     )
     .await
     .unwrap_or(Outcome::TransportError)
@@ -169,7 +175,15 @@ async fn get(
     Ok((parts.status, parts.headers))
 }
 
-async fn exchange(url: &str, path: &str, credentials: &ConnectionRequest) -> Outcome {
+async fn exchange(
+    url: &str,
+    path: &str,
+    credentials: &ConnectionRequest,
+    mut allowed: impl FnMut(bool) -> bool,
+) -> Outcome {
+    if !allowed(false) {
+        return Outcome::Superseded;
+    }
     let (status, headers) = match get(url, None).await {
         Ok(v) => v,
         Err(e) => return e,
@@ -189,12 +203,12 @@ async fn exchange(url: &str, path: &str, credentials: &ConnectionRequest) -> Out
         .filter_map(|v| v.to_str().ok())
         .find_map(|v| digest_auth::parse(v).ok());
     let Some(mut prompt) = prompt else {
-        return Outcome::Rejected { http_status: 401 };
+        return Outcome::DigestChallengeUnavailable { http_status: 401 };
     };
     let context = digest_auth::AuthContext::new(&credentials.username, &credentials.password, path);
     let authorization = match prompt.respond(&context) {
         Ok(answer) => answer.to_string(),
-        Err(_) => return Outcome::TransportError,
+        Err(_) => return Outcome::DigestChallengeUnavailable { http_status: 401 },
     };
     if !credentials
         .authorization
@@ -202,10 +216,14 @@ async fn exchange(url: &str, path: &str, credentials: &ConnectionRequest) -> Out
     {
         return Outcome::MissingCredentials;
     }
+    if !allowed(true) {
+        return Outcome::Superseded;
+    }
     match get(url, Some(authorization)).await {
         Ok((status, _)) if matches!(status.as_u16(), 200 | 204) => Outcome::Accepted {
             http_status: status.as_u16(),
         },
+        Ok((StatusCode::UNAUTHORIZED, _)) => Outcome::AuthenticationRejected { http_status: 401 },
         Ok((status, _)) => Outcome::Rejected {
             http_status: status.as_u16(),
         },

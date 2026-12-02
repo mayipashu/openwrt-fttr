@@ -8,6 +8,8 @@ mod queries;
 pub use queries::*;
 mod fpga;
 pub use fpga::*;
+mod pon_stats;
+pub use pon_stats::*;
 mod hl202;
 mod provisioning;
 mod results;
@@ -22,6 +24,7 @@ pub use commands::*;
 pub use operations::*;
 mod topology;
 pub use topology::*;
+pub mod uci_defaults;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]

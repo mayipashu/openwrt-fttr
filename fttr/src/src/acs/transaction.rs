@@ -22,6 +22,7 @@ impl DispatchUndo {
             .expect("prepared task remains locked");
         task.state = TaskState::Queued;
         task.sent = self.sent;
+        state.intents.remove(&self.id);
         state.release_dispatch(self.id);
     }
 }
@@ -78,6 +79,7 @@ impl Server {
         }
         match self.save(state) {
             Ok(()) => {
+                state.notify_followup(&state.tasks[&id].device);
                 super::connection_request::wake();
                 crate::provisioning::controller::wake_device(&state.tasks[&id].device);
                 json!(state.tasks[&id])
@@ -101,6 +103,10 @@ impl Server {
             .results
             .extract_if(.., |id, _| tasks.iter().any(|(task_id, _)| id == task_id))
             .collect();
+        let intents: Vec<_> = state
+            .intents
+            .extract_if(.., |id, _| tasks.iter().any(|(task_id, _)| id == task_id))
+            .collect();
         let sessions: Vec<_> = state
             .sessions
             .extract_if(.., |_, (id, _, _)| id == device)
@@ -110,11 +116,17 @@ impl Server {
                 for (id, _) in &tasks {
                     state.release_dispatch(*id);
                 }
+                state.invalidate_tree(device);
+                state.close_cwmp_activity(device);
+                state.connection_requests.remove(device);
+                state.connection_request_proofs.remove(device);
+                super::recovery::prune(state);
                 Ok(())
             }
             Err(err) => {
                 state.tasks.extend(tasks);
                 state.results.extend(results);
+                state.intents.extend(intents);
                 state.sessions.extend(sessions);
                 Err(err)
             }
