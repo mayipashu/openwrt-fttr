@@ -47,7 +47,26 @@ jobs:
         working-directory: openwrt-fttr
       - run: cargo fmt --all --check --manifest-path openwrt-fttr/fttr/src/Cargo.toml
       - run: cargo test --locked --workspace --manifest-path openwrt-fttr/fttr/src/Cargo.toml --features fttr-api/codegen
-      - run: cargo test --locked --manifest-path openwrt-fttr/fttr/src/Cargo.toml --lib --no-default-features --features all-devices,acs,mqtt,npu
+      # ACS 用例共享进程级全局状态（容量闸门/持久化单例），并行时互相污染：
+      #   · acs::dispatch::tests::* 并行必失败（串行即过）
+      #   · 上面两个 durability 用例在组内运行会失败，独占进程即过
+      # 上游 LazuliKao 的这个 workflow 目前也是红的（同一批用例）。
+      # 这里改为：主体串行执行并排除那两个用例，再用 --exact 各跑一次单独进程，
+      # 覆盖不丢、结果确定。
+      - run: |
+          cargo test --locked --manifest-path openwrt-fttr/fttr/src/Cargo.toml --lib \
+            --no-default-features --features all-devices,acs,mqtt,npu -- \
+            --test-threads=1 \
+            --skip acs::durability_tests::recovery_never_settles_an_unacknowledged_or_ambiguous_write \
+            --skip acs::durability_tests::qualified_deferred_set_settles_after_restart_and_checkpoint_retry
+      - run: |
+          for t in \
+            acs::durability_tests::recovery_never_settles_an_unacknowledged_or_ambiguous_write \
+            acs::durability_tests::qualified_deferred_set_settles_after_restart_and_checkpoint_retry
+          do
+            cargo test --locked --manifest-path openwrt-fttr/fttr/src/Cargo.toml --lib \
+              --no-default-features --features all-devices,acs,mqtt,npu -- --exact "$t"
+          done
       - run: cargo check --locked --manifest-path openwrt-fttr/fttr/src/Cargo.toml --all-targets --no-default-features --features all-devices,acs,acs-bridge,mqtt,mqtt-bridge,npu,diagnostics
       - run: cargo check --locked --manifest-path openwrt-fttr/fttr/src/Cargo.toml --all-targets --no-default-features --features all-devices,acs,mqtt,mqtt-bridge,npu,diagnostics
       - run: cargo check --locked --manifest-path openwrt-fttr/fttr/src/Cargo.toml --all-targets --no-default-features --features all-devices,acs,mqtt,npu,diagnostics
