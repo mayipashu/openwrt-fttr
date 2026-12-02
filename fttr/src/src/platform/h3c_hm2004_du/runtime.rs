@@ -13,11 +13,13 @@ use super::activation::{clear_offline_hardware, RangingSession};
 use crate::ipc::{self, SubDevice};
 use crate::model::IpcResponse;
 use crate::platform::context::PlatformContext;
-use crate::platform::openwrt::network;
 use crate::platform::h3c_hm2004_du::{
     calibration as optical_calibration, diagnostics as fpga_diag, firmware as fpga, fmcs as bosa,
 };
-use crate::pon_engine::ploam::{OnuState, PloamFrame, PLOAM_REQUEST_PASSWORD, PLOAM_UPSTREAM_PASSWORD};
+use crate::platform::openwrt::network;
+use crate::pon_engine::ploam::{
+    OnuState, PloamFrame, PLOAM_REQUEST_PASSWORD, PLOAM_UPSTREAM_PASSWORD,
+};
 use crate::pon_engine::PonEngine;
 use std::collections::{BTreeMap, BTreeSet};
 
