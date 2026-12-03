@@ -109,12 +109,21 @@ pub struct PloamFrame {
 }
 
 impl PloamFrame {
-    /// The post-ranging type-1 Alloc-ID equals the assigned ONU-ID.
+    /// Downstream `0x0E` is `Configure_Port_ID`. G.984.3 downstream PLOAM:
+    /// `port_id = (c[1] << 4) | (c[2] >> 4)`, and the ONU installs that value
+    /// as its OMCI GEM port (`gpon_cb_set_omci_gem`).
+    ///
+    /// Third-party ONUs ignore this message and keep their vendor default
+    /// (this platform's convention is `0x100 + ONU ID`), which is why they
+    /// register fine. The open HL202 firmware obeys it, so announcing the
+    /// bare ONU id pinned its OMCI GEM to 0 and the FPGA never classified
+    /// the upstream OMCI frames. Announce the GEM this daemon really uses.
     pub fn assign_alloc_id(onu_id: u8) -> Self {
         let mut payload = [0; 10];
         payload[0] = 1;
-        payload[1] = onu_id >> 4;
-        payload[2] = onu_id << 4;
+        let port_id: u16 = 0x100 + u16::from(onu_id);
+        payload[1] = (port_id >> 4) as u8;
+        payload[2] = ((port_id & 0xf) << 4) as u8;
         Self::new(onu_id, 0x0e, payload)
     }
 

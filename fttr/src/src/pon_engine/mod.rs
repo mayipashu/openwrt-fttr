@@ -196,10 +196,14 @@ mod tests {
         assert!(
             PloamFrame::from_bytes(&[1, 9, 0x0e, 1, 0x0e, 1, 0, 0x10, 0, 0, 0, 1, 0xe2]).is_none()
         );
-        // Native, unmodified frame after TN=10 / shift=0: CRC and copied
-        // Assign_Alloc-ID payload both match, unlike the capture above.
-        let ack =
-            PloamFrame::from_bytes(&[1, 9, 0x0e, 1, 0x0e, 1, 0, 0x10, 0, 0, 0, 0, 0xe2]).unwrap();
+        // The stock trace above announces port_id = onu_id. We deliberately
+        // announce `0x100 + onu_id` instead (see assign_alloc_id), so the ACK
+        // is built from our own frame rather than the stock capture.
+        let announced = PloamFrame::assign_alloc_id(1);
+        let mut ack_payload = [0u8; 10];
+        ack_payload[0] = announced.message_id;
+        ack_payload[1..].copy_from_slice(&announced.to_bytes()[..9]);
+        let ack = PloamFrame::new(1, super::ploam::PLOAM_UPSTREAM_ACK, ack_payload);
         assert_eq!(ack.payload[0], 0x0e);
         assert_eq!(
             ack.payload[1..],
