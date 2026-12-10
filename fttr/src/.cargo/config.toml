@@ -1,6 +1,5 @@
 [target.aarch64-unknown-linux-musl]
 rustflags = [
-  "-C", "linker=rust-lld",
+  "-C", "linker=/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc",
   "-C", "target-feature=-crt-static",
-  "-C", "link-arg=-dynamic",
 ]
